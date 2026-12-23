@@ -57,8 +57,8 @@ public:
     Row next(int32_t token) {
         const Row& e = weights("token_embd.weight");
         const size_t n = (size_t) f_.find("token_embd.weight")->shape[0];
-        Row h(e.begin() + (std::ptrdiff_t) (n * (size_t) token),
-              e.begin() + (std::ptrdiff_t) (n * ((size_t) token + 1)));
+        const double* row = e.data() + n * (size_t) token;
+        Row h(row, row + n);
         for (int i = 0; i < layers_; ++i) {
             const std::string b = "blk." + std::to_string(i) + ".";
             const Row x = norm(h, weights(b + "attn_norm.weight"));
