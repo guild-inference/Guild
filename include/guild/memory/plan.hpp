@@ -147,6 +147,7 @@ struct ExecutionPlan {
     // Total detected capacity
     uint64_t total_host_ram_bytes = 0;
     uint64_t total_gpu_vram_bytes = 0;
+    bool unified_memory = false; ///< the GPU's bytes are a share of the host's, not a second pool
 
     std::string to_human_string() const;
     std::string to_json_string() const;

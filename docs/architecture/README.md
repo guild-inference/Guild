@@ -2,7 +2,8 @@
 
 Guild runs a mixture-of-experts model on one normal PC: one GPU (NVIDIA or AMD) plus system RAM, on Windows or
 Linux. The engine is C++ (CUDA or HIP kernels); a Python layer in `serve/` provides the web app and the
-Anthropic-shaped API in front of the engine's OpenAI-compatible server.
+Anthropic-shaped API in front of the engine's OpenAI-compatible server. On Apple silicon an experimental engine of its
+own runs on the Mac's GPU ([METAL_BACKEND.md](METAL_BACKEND.md)); the rest of this file describes the others.
 
 This file is the map. It says what the parts are, how a token flows through them, and which document has the
 detail - it repeats none of them.
@@ -112,6 +113,7 @@ drove the split.
 | [MODEL_RUNNERS.md](MODEL_RUNNERS.md) | What a runner is, how one is resolved from metadata, how to add one |
 | [KERNEL_ABI.md](KERNEL_ABI.md), [GKERNEL_FORMAT.md](GKERNEL_FORMAT.md), [GKMODULE.md](GKMODULE.md) | The C ABI, `.gkernel` packages, runtime `.gkmodule` components |
 | [GPACK_FORMAT.md](GPACK_FORMAT.md), [GEXEC_CONTRACT.md](GEXEC_CONTRACT.md) | Container layouts, identity and invalidation rules |
+| [METAL_BACKEND.md](METAL_BACKEND.md) | The Apple silicon engine: why it is separate, its parts, tests and measurements |
 | [CPU_BACKEND_OWNERSHIP.md](CPU_BACKEND_OWNERSHIP.md), [CUDA_BACKEND_OWNERSHIP.md](CUDA_BACKEND_OWNERSHIP.md), [EXTERNAL_BACKENDS.md](EXTERNAL_BACKENDS.md), [REPOSITORY_SPLIT_PLAN.md](REPOSITORY_SPLIT_PLAN.md) | Which repository owns which arithmetic, and the gates between them |
 | [PHASE2E_CONCURRENCY.md](PHASE2E_CONCURRENCY.md), [PHASE2E_PACKAGE_LIFECYCLE.md](PHASE2E_PACKAGE_LIFECYCLE.md) | Session/package concurrency and package lifetimes |
 | [../quality/CODE_STYLE.md](../quality/CODE_STYLE.md), [../CONTRIBUTING.md](../CONTRIBUTING.md) | How to write and build code here |

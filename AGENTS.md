@@ -30,6 +30,8 @@ app are listed in the run config and implemented in `serve/mcp.py` (stdio and St
   `bench/results/`; audits in [docs/quality/](docs/quality/); release pipelines in
   [docs/releases/PIPELINES.md](docs/releases/PIPELINES.md). Server or startup problems usually end up in
   [docs/CORRECTNESS_RECOVERY.md](docs/CORRECTNESS_RECOVERY.md).
+- Apple silicon: the Metal engine is `-DGUILD_ENABLE_METAL=ON` (`src/metal/`, `src/runtime/metal.cpp`), experimental and
+  separate from the CUDA engine: [docs/architecture/METAL_BACKEND.md](docs/architecture/METAL_BACKEND.md).
 - AMD (HIP) and multi-GPU: the HIP backend is `-DGUILD_ENABLE_HIP=ON` (`cmake/hip_backend.cmake`), the second-GPU
   expert tier is `include/guild/core/peer_experts.hpp`, and the ownership boundary between this repository and
   the external backends is [docs/architecture/EXTERNAL_BACKENDS.md](docs/architecture/EXTERNAL_BACKENDS.md).

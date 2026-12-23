@@ -60,4 +60,9 @@ private:
     std::vector<std::unique_ptr<IModelArchetype>> registry_;
 };
 
+/// Replaces the geometry in `desc` by that of the GGUF its file_path names, with the size the experts have there (an
+/// archetype can only assume a quantization), and returns the bytes of weights in all its shards.  0, and `desc` as it
+/// was, when there is no such file or no archetype knows it.  The name stays: it is what the user calls the model.
+uint64_t describe_local_gguf(ModelDescriptor& desc);
+
 } // namespace guild::model

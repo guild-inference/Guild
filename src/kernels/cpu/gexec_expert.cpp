@@ -49,22 +49,6 @@ namespace guild::kernels::cpu {
 void canonical_gu_avx2(const uint8_t*, const ActQ* const*, int, float* const*, int, int);
 void canonical_down_avx2(const uint8_t*, const ActQ* const*, int, float* const*, int, int);
 
-bool is_gexec_interleaved_impl(const char* impl_id) noexcept {
-    if (!impl_id)
-        return false;
-    return std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx2") == 0 ||
-           std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx512") == 0;
-}
-
-bool is_gexec_optimized_cpu_impl(const char* impl_id) noexcept {
-    if (!impl_id)
-        return false;
-    return std::strcmp(impl_id, "cpu.expert_pool.gexec_fused_avx2") == 0 ||
-           std::strcmp(impl_id, "cpu.expert_pool.gexec_fused_avx512") == 0 ||
-           std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx2") == 0 ||
-           std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx512") == 0;
-}
-
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"

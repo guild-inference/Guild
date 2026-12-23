@@ -18,8 +18,8 @@ include(cmake/CUDABackend.cmake)
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(GUILD_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
 if(GUILD_ENABLE_SYCL)
-  if(GUILD_ENABLE_CUDA OR GUILD_ENABLE_HIP)
-    message(FATAL_ERROR "GUILD_ENABLE_SYCL is a separate backend; leave GUILD_ENABLE_CUDA and GUILD_ENABLE_HIP off")
+  if(GUILD_ENABLE_CUDA OR GUILD_ENABLE_HIP OR GUILD_ENABLE_METAL)
+    message(FATAL_ERROR "GUILD_ENABLE_SYCL is a separate backend; leave the other GUILD_ENABLE_ backends off")
   endif()
   message(WARNING "GUILD_ENABLE_SYCL: the Intel Arc engine is experimental (community port, docs/INTEL_ARC.md)")
   add_subdirectory(sycl)
@@ -59,6 +59,19 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+# The CPU to build for, asked for as ggml does.  CMAKE_SYSTEM_PROCESSOR alone is the one CMake runs on, which an x64
+# build on Windows on ARM or CMAKE_OSX_ARCHITECTURES=x86_64 on a Mac is not for.
+set(_guild_target_cpu "${CMAKE_SYSTEM_PROCESSOR}")
+if(CMAKE_OSX_ARCHITECTURES)
+  set(_guild_target_cpu "${CMAKE_OSX_ARCHITECTURES}")
+elseif(CMAKE_GENERATOR_PLATFORM)
+  set(_guild_target_cpu "${CMAKE_GENERATOR_PLATFORM}")
+endif()
+set(_guild_target_arm64 OFF)
+if(_guild_target_cpu MATCHES "^(arm64|ARM64|aarch64)$")
+  set(_guild_target_arm64 ON)
+endif()
+
 option(GUILD_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 option(GUILD_BUILTIN_CUDA_MOE "Bundle the independent CDM1 CUDA MoE backend" ON)
 # AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
@@ -74,6 +87,8 @@ if(GUILD_HIP_GFX906)
   set(GUILD_ENABLE_CUDA ON CACHE BOOL "" FORCE)
 endif()
 option(GUILD_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
+# EXPERIMENTAL: Apple GPUs, an engine of its own (src/metal/) that runs qwen35moe models; docs/architecture/METAL_BACKEND.md
+option(GUILD_ENABLE_METAL "EXPERIMENTAL: build the Metal engine for Apple silicon (macOS 15 or newer)" OFF)
 option(GUILD_PREFILL_MMQ "Build the optional GGML MMQ prefill path for HIP" OFF)
 # CUDA: MMQ prompt kernels for Q4_K / Q5_K / Q5_1 (Unsloth's UD-Q4_K_XL experts).  Off by default: the engine loads
 # every kernel when it starts (CUDA_MODULE_LOADING=EAGER), so these took ~5 MB of VRAM - 1-3 expert slots - from every
@@ -85,6 +100,9 @@ if(GUILD_PREFILL_MMQ AND NOT GUILD_ENABLE_HIP)
 endif()
 if(GUILD_ENABLE_CUDA AND GUILD_ENABLE_HIP AND NOT GUILD_HIP_GFX906)
   message(FATAL_ERROR "GUILD_ENABLE_CUDA and GUILD_ENABLE_HIP are separate backends; enable only one")
+endif()
+if(GUILD_ENABLE_METAL AND (GUILD_ENABLE_CUDA OR GUILD_ENABLE_HIP))
+  message(FATAL_ERROR "GUILD_ENABLE_METAL is a separate backend; leave GUILD_ENABLE_CUDA and GUILD_ENABLE_HIP off")
 endif()
 if(GUILD_ENABLE_HIP)
   include(cmake/hip_backend.cmake)
@@ -244,6 +262,11 @@ if(GUILD_BUILD_TESTS)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE guild_artifact)
   add_test(NAME gguf_split_test COMMAND gguf_split_test)
+endif()
+
+# ---- guild_metal (Apple GPU engine) ---------------------------------------
+if(GUILD_ENABLE_METAL)
+  include(cmake/metal_backend.cmake)
 endif()
 
 # ---- guild_plan ----------------------------------------------------------
@@ -1115,8 +1138,17 @@ include(cmake/CPUBackend.cmake)
 target_include_directories(guild_artifact INTERFACE "${_guild_cpu_source}/include")
 add_library(guild_kernels_cpu STATIC src/kernels/cpu/pool.cpp src/kernels/cpu/pack_layout.cpp src/kernels/cpu/numa.cpp)
 target_include_directories(guild_kernels_cpu PUBLIC include)
-guild_cpu_attach_base(guild_kernels_cpu ${GUILD_BUILTIN_CPU})
-if(GUILD_BUILTIN_CPU)
+# The pinned CPU repository's probes and fast kernels are x86 only.  An arm64 build (Apple silicon) compiles its portable
+# part, whose dot products are ggml-cpu's NEON ones, and src/kernels/cpu/arm64_host.cpp in place of the rest.
+if(_guild_target_arm64)
+  target_include_directories(guild_kernels_cpu PUBLIC "${_guild_cpu_source}/include")
+  target_sources(guild_kernels_cpu PRIVATE src/kernels/cpu/arm64_host.cpp)
+else()
+  guild_cpu_attach_base(guild_kernels_cpu ${GUILD_BUILTIN_CPU})
+endif()
+if(GUILD_BUILTIN_CPU AND _guild_target_arm64)
+  target_compile_definitions(guild_kernels_cpu PUBLIC GUILD_BUNDLED_CPU_ARITHMETIC=1)
+elseif(GUILD_BUILTIN_CPU)
   target_sources(guild_kernels_cpu PRIVATE src/kernels/cpu/gexec_expert.cpp)
   if(MSVC)
     set_source_files_properties(src/kernels/cpu/gexec_expert.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
@@ -1136,6 +1168,11 @@ target_link_libraries(guild_cli PUBLIC guild_kernels_cpu guild_warnings)
 if(GUILD_ENABLE_CUDA)
   target_link_libraries(guild_cli PUBLIC ${_guild_gpu_runtime_target})
   target_compile_definitions(guild_cli PUBLIC GUILD_ENABLE_CUDA=1)
+endif()
+if(GUILD_ENABLE_METAL)
+  # PUBLIC, as for CUDA: the planner, the runtime, the server and the command line all link guild_cli
+  target_link_libraries(guild_cli PUBLIC guild_metal)
+  target_compile_definitions(guild_cli PUBLIC GUILD_ENABLE_METAL=1)
 endif()
 
 # ---- guild_memory (Native Execution Memory Planner) -----------------------
@@ -1209,11 +1246,15 @@ else()
     src/gexec/gexec_optimizer.cpp
     src/kernels/registry.cpp
     src/model/runner.cpp
-    src/runtime/model_stub.cpp
-    src/runtime/session_stub.cpp
     src/runtime/batch.cpp
     src/runtime/chat_template.cpp
+    src/runtime/host_sampler.cpp
     src/runtime/tokenizer.cpp)
+  if(GUILD_ENABLE_METAL)
+    target_sources(guild_runtime PRIVATE src/runtime/metal.cpp)
+  else()
+    target_sources(guild_runtime PRIVATE src/runtime/model_stub.cpp src/runtime/session_stub.cpp)
+  endif()
   target_include_directories(guild_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(guild_runtime PUBLIC guild_spec guild_model guild_memory guild_warnings ${CMAKE_DL_LIBS})
 endif()
@@ -1409,6 +1450,11 @@ if(GUILD_BUILD_TESTS)
       -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${CMAKE_CURRENT_BINARY_DIR}
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemotron_transcribe/gate.cmake)
   endif()
+  if(NOT GUILD_ENABLE_CUDA AND NOT GUILD_ENABLE_HIP) # guild_runtime has the host sampler where no device samples
+    add_executable(host_sampler_test tests/core/host_sampler_test.cpp)
+    target_link_libraries(host_sampler_test PRIVATE guild_runtime)
+    add_test(NAME host_sampler_test COMMAND host_sampler_test)
+  endif()
   add_executable(tokenizer_parity_test tests/core/tokenizer_parity_test.cpp)
   target_link_libraries(tokenizer_parity_test PRIVATE guild_runtime guild_server guild_cli)
   add_test(NAME tokenizer_fail_closed_test COMMAND tokenizer_parity_test --unloaded-only)
@@ -1437,18 +1483,20 @@ if(GUILD_BUILD_TESTS)
   add_test(NAME gexec_contract_test COMMAND gexec_contract_test)
   set_tests_properties(gexec_contract_test PROPERTIES TIMEOUT 60)
 
-  add_executable(gexec_optimizer_test tests/core/gexec_optimizer_test.cpp)
-  target_link_libraries(gexec_optimizer_test PRIVATE guild_runtime guild_models guild_cli)
-  add_test(NAME gexec_optimizer_test COMMAND gexec_optimizer_test)
-  set_tests_properties(gexec_optimizer_test PROPERTIES TIMEOUT 240)
-  # the kernel parity checks again with the 512-bit i-quant kernels on any AVX-512 BW CPU (not only VNNI/VBMI hosts)
-  add_test(NAME gexec_kernels_iq512 COMMAND gexec_optimizer_test --kernels)
-  set_tests_properties(gexec_kernels_iq512 PROPERTIES TIMEOUT 240 ENVIRONMENT "GUILD_GEXEC_IQ512=1")
-  # GUILD_IQ_MT_MIN above 2: groups smaller than it run each token alone, groups of 1..8 still give ggml's bits
-  add_test(NAME gexec_kernels_mt3 COMMAND gexec_optimizer_test --kernels)
-  set_tests_properties(gexec_kernels_mt3 PROPERTIES TIMEOUT 240 ENVIRONMENT "GUILD_IQ_MT_MIN=3")
-  add_test(NAME gexec_kernels_mt4 COMMAND gexec_optimizer_test --kernels)
-  set_tests_properties(gexec_kernels_mt4 PROPERTIES TIMEOUT 240 ENVIRONMENT "GUILD_IQ_MT_MIN=4")
+  if(NOT _guild_target_arm64) # it checks the x86 GEXEC kernels against each other
+    add_executable(gexec_optimizer_test tests/core/gexec_optimizer_test.cpp)
+    target_link_libraries(gexec_optimizer_test PRIVATE guild_runtime guild_models guild_cli)
+    add_test(NAME gexec_optimizer_test COMMAND gexec_optimizer_test)
+    set_tests_properties(gexec_optimizer_test PROPERTIES TIMEOUT 240)
+    # the kernel parity checks again with the 512-bit i-quant kernels on any AVX-512 BW CPU (not only VNNI/VBMI hosts)
+    add_test(NAME gexec_kernels_iq512 COMMAND gexec_optimizer_test --kernels)
+    set_tests_properties(gexec_kernels_iq512 PROPERTIES TIMEOUT 240 ENVIRONMENT "GUILD_GEXEC_IQ512=1")
+    # GUILD_IQ_MT_MIN above 2: groups smaller than it run each token alone, groups of 1..8 still give ggml's bits
+    add_test(NAME gexec_kernels_mt3 COMMAND gexec_optimizer_test --kernels)
+    set_tests_properties(gexec_kernels_mt3 PROPERTIES TIMEOUT 240 ENVIRONMENT "GUILD_IQ_MT_MIN=3")
+    add_test(NAME gexec_kernels_mt4 COMMAND gexec_optimizer_test --kernels)
+    set_tests_properties(gexec_kernels_mt4 PROPERTIES TIMEOUT 240 ENVIRONMENT "GUILD_IQ_MT_MIN=4")
+  endif()
 
   add_executable(multi_model_isolation_test tests/core/multi_model_isolation_test.cpp)
   target_link_libraries(multi_model_isolation_test PRIVATE guild_server guild_runtime guild_models guild_memory guild_model guild_cli)
@@ -1702,7 +1750,13 @@ if(GUILD_NATIVE_EXPERTS)
   # part of guild_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   if(GUILD_BUILTIN_CPU)
-    guild_cpu_attach_native(guild_kernels_cpu)
+    if(_guild_target_arm64)
+      target_sources(guild_kernels_cpu PRIVATE "${_guild_cpu_source}/src/backend.cpp"
+        "${_guild_cpu_source}/src/vector_ops.cpp" "${_guild_cpu_source}/src/kernels/cpu/native_expert.cpp")
+      target_include_directories(guild_kernels_cpu PRIVATE "${_guild_cpu_source}/third_party/ggml")
+    else()
+      guild_cpu_attach_native(guild_kernels_cpu)
+    endif()
     target_link_libraries(guild_kernels_cpu PUBLIC ggml-cpu ggml-base)
   endif()
   if(GUILD_ISA_FLOOR STREQUAL "avx")
@@ -1711,6 +1765,33 @@ if(GUILD_NATIVE_EXPERTS)
     target_compile_definitions(guild_kernels_cpu PRIVATE GUILD_ISA_FLOOR_NONE=1)
   endif()
   target_compile_definitions(guild_kernels_cpu PUBLIC GUILD_NATIVE_EXPERTS=1)
+  if(GUILD_BUILD_TESTS AND GUILD_BUILTIN_CPU)
+    add_executable(tokenizer_gguf_test tests/core/tokenizer_gguf_test.cpp)
+    target_link_libraries(tokenizer_gguf_test PRIVATE guild_runtime ggml-base)
+    add_test(NAME tokenizer_gguf_test COMMAND tokenizer_gguf_test)
+  endif()
+  if(GUILD_ENABLE_METAL AND GUILD_BUILD_TESTS)
+    # synthetic, a few seconds together; exit 77 on a Mac without a GPU the engine runs on (a virtual machine)
+    foreach(_test metal_kernels_test metal_engine_test metal_runtime_test)
+      add_executable(${_test} tests/metal/${_test}.cpp)
+      target_include_directories(${_test} PRIVATE src/metal)
+      target_link_libraries(${_test} PRIVATE guild_metal ggml-base)
+      add_test(NAME ${_test} COMMAND ${_test})
+      set_tests_properties(${_test} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+      # The same work with the kernels' memory accesses checked: an out-of-bounds write ends without an error
+      # otherwise.  Without the last two settings the findings go to the system log and the test passes (man
+      # MetalValidation).
+      add_test(NAME ${_test}_validated COMMAND ${_test})
+      set_tests_properties(${_test}_validated PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 ENVIRONMENT
+        "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1;MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1;MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1")
+    endforeach()
+    target_link_libraries(metal_runtime_test PRIVATE guild_server guild_runtime)
+    add_executable(metal_tui_test tests/metal/metal_tui_test.cpp src/cli/tui.cpp)
+    target_link_libraries(metal_tui_test PRIVATE guild_runtime guild_cli guild_model guild_memory guild_server
+      guild_models guild_artifact guild_warnings guild_metal ggml-base)
+    add_test(NAME metal_tui_test COMMAND metal_tui_test)
+    set_tests_properties(metal_tui_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity src/kernels/cpu/router_dot_parity.cpp)
   target_link_libraries(router_dot_parity PRIVATE guild_kernels_cpu)

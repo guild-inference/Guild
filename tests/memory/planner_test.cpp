@@ -249,6 +249,95 @@ int main() {
     }
 
     // =========================================================================
+    // Unified memory (Apple silicon): one pool, counted once
+    // =========================================================================
+    {
+        guild::model::ModelDescriptor ornith;
+        ornith.archetype = guild::model::ModelArchetype::Qwen35MoE;
+        ornith.arch_name = "qwen35moe";
+        ornith.attn.n_embd = 2048;
+        ornith.attn.n_layers = 40;
+        ornith.attn.n_heads = 16;
+        ornith.attn.n_kv_heads = 2;
+        ornith.attn.head_dim = 256;
+        ornith.attn.context_length = 262144;
+        ornith.attn.vocab_size = 248320;
+        ornith.attn.full_attn_interval = 4;
+        ornith.moe.n_routed_experts = 256;
+        ornith.moe.k_active_experts = 8;
+        ornith.moe.expert_dim_ff = 512;
+        ornith.moe.expert_blob_bytes = 1907936; // 18.20 GiB of experts
+        const auto mac = [](uint64_t ram_gib, double gpu_gib) {
+            HardwareInfo hw;
+            hw.ram_total_bytes = ram_gib << 30;
+            hw.gpu_vram_bytes = (uint64_t) (gpu_gib * (double) (1ull << 30));
+            hw.has_metal = hw.unified_memory = true;
+            hw.sync_gib();
+            return hw;
+        };
+        const auto total = [](const ExecutionPlan& p) {
+            return p.dense_gpu_bytes + p.routed_experts_ram_bytes + p.persistent_gpu_kv_bytes + p.prompt_scratch_bytes +
+                   p.safety_reserve_bytes;
+        };
+
+        // 32 GiB: everything resident, no second copy of anything, at the longest context the engine holds
+        const HardwareInfo hw = mac(32, 30.4);
+        ExecutionPlan plan = MemoryPlanner::plan(ornith, hw);
+        CHECK(plan.unified_memory && plan.context_length == 32768 && plan.kv_mode == KvMode::Resident);
+        CHECK(plan.persistent_gpu_kv_bytes == 671088640ULL); // 640 MiB
+        CHECK(plan.routed_experts_in_ram == plan.total_routed_experts && plan.total_routed_experts == 10240);
+        CHECK(plan.routed_experts_in_gpu == 0 && plan.routed_experts_on_file == 0 && plan.pinned_host_bytes == 0);
+        CHECK(!plan.expert_cache_auto && plan.warnings.empty());
+        CHECK(MemoryPlanner::validate(plan, hw, ornith).ok());
+        CHECK(total(plan) + plan.remaining_vram_bytes == (28ULL << 30)); // 4 GiB stay with the system
+        CHECK(plan.to_human_string().find("Unified memory") != std::string::npos);
+        CHECK(plan.to_json_string().find("\"unified_memory\": true") != std::string::npos);
+
+        // Qwen3.8's 55 GiB of experts do not fit, and the plan says so instead of counting the same bytes twice
+        plan = MemoryPlanner::plan(desc, hw);
+        const PlanValidation refused = MemoryPlanner::validate(plan, hw, desc);
+        CHECK(!refused.ok() && refused.errors.size() == 1);
+        CHECK(plan.context_length == 4096 && plan.warnings.size() == 1); // the context gave way first
+
+        // the context gives way when that is enough
+        const HardwareInfo tight = mac(25, 24.0);
+        plan = MemoryPlanner::plan(ornith, tight);
+        CHECK(plan.context_length < 32768 && plan.context_length >= 4096 && plan.warnings.size() == 1);
+        CHECK(MemoryPlanner::validate(plan, tight, ornith).ok());
+
+        // with the file at hand its own size counts, whatever the geometry suggests: Ornith's Q4_K_M fits 32 GiB with
+        // the whole context and not 24, and its Q8_0, the same model otherwise, not even 32
+        PlannerOptions file;
+        file.model_bytes = 21713000000ULL;
+        plan = MemoryPlanner::plan(ornith, hw, file);
+        CHECK(plan.dense_gpu_bytes + plan.routed_expert_total_bytes == file.model_bytes);
+        CHECK(plan.context_length == 32768 && MemoryPlanner::validate(plan, hw, ornith).ok());
+        const HardwareInfo small = mac(24, 22.8);
+        CHECK(!MemoryPlanner::validate(MemoryPlanner::plan(ornith, small, file), small, ornith).ok());
+        // a 32 GiB Mac that gives the GPU two thirds: refused, with the setting that would do
+        const HardwareInfo stock = mac(32, 21.33);
+        const PlanValidation raise = MemoryPlanner::validate(MemoryPlanner::plan(ornith, stock, file), stock, ornith);
+        CHECK(!raise.ok() && raise.errors[0].find("iogpu.wired_limit_mb=28672") != std::string::npos);
+        // where the GPU gets less than the RAM short of the headroom, its share is what the plan adds up to
+        const HardwareInfo share = mac(32, 24.0);
+        plan = MemoryPlanner::plan(ornith, share, file);
+        CHECK(total(plan) + plan.remaining_vram_bytes == (24ULL << 30) && plan.prompt_scratch_bytes > 0);
+        CHECK(MemoryPlanner::validate(plan, share, ornith).ok());
+        file.model_bytes = 37802000000ULL;
+        const PlanValidation large = MemoryPlanner::validate(MemoryPlanner::plan(ornith, hw, file), hw, ornith);
+        CHECK(!large.ok() && large.errors[0].find("sysctl") == std::string::npos); // no setting makes room for that
+
+        // a shorter request is taken as it is, and a machine without unified memory is planned as before
+        PlannerOptions shorter;
+        shorter.context_length = 8192;
+        CHECK(MemoryPlanner::plan(ornith, hw, shorter).context_length == 8192);
+        HardwareInfo card = hw;
+        card.unified_memory = card.has_metal = false;
+        CHECK(!MemoryPlanner::plan(ornith, card).unified_memory);
+        std::cout << "[Unified memory Passed] " << refused.errors[0] << "\n";
+    }
+
+    // =========================================================================
     // Test 9: Existing qwen4exp execution behavior remains unchanged
     // =========================================================================
     {

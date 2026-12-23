@@ -381,7 +381,11 @@ guild_device_capabilities_v1_t query_device_capabilities(const hardware::Hardwar
     caps.struct_size = sizeof(guild_device_capabilities_v1_t);
     caps.abi_version = GUILD_KERNEL_ABI_VERSION_V1;
     caps.available_backends = GUILD_BACKEND_CPU;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    caps.cpu_isa_flags = 0; // the ISA flags name x86 extensions; the arm64 pool runs ggml-cpu's NEON kernels
+#else
     caps.cpu_isa_flags = GUILD_ISA_SSE42 | GUILD_ISA_AVX;
+#endif
     if (hw.isa_avx2)
         caps.cpu_isa_flags |= GUILD_ISA_AVX2 | GUILD_ISA_FMA | GUILD_ISA_F16C;
     if (hw.isa_bmi2)
@@ -1725,7 +1729,9 @@ void KernelRegistry::register_builtin_kernels() {
         auto d = make_base(GUILD_OP_BATCHED_EXPERT_EXEC, "cpu.expert_pool.split_multi_native",
                            "builtin.guild-kernels-cpu", GUILD_BACKEND_CPU, 100);
         d.impl_version = GUILD_BUNDLED_CPU_IMPL_VERSION;
+#if !defined(__aarch64__) && !defined(_M_ARM64) // there it is ggml-cpu, built for the host
         d.required_cpu_isa = GUILD_ISA_AVX2;
+#endif
         d.max_batch_rows = 512;
         d.max_dim_n = 2560;
         d.max_dim_k = 2560;
@@ -1734,6 +1740,7 @@ void KernelRegistry::register_builtin_kernels() {
 #endif
         register_op(d, ignore_err);
     }
+#if !defined(__aarch64__) && !defined(_M_ARM64) // the GEXEC kernels are AVX2 and AVX-512 (gexec_expert.cpp)
     {
         auto d = make_base(GUILD_OP_BATCHED_EXPERT_EXEC, kernels::cpu::kGExecFusedAvx512ImplId,
                            "builtin.guild-kernels-cpu", GUILD_BACKEND_CPU, 98);
@@ -1780,6 +1787,7 @@ void KernelRegistry::register_builtin_kernels() {
         d.next_ext = kernels::cpu::guild_cpu_gexec_interleaved_avx2_table_v2();
         register_op(d, ignore_err);
     }
+#endif
     {
         auto d = make_base(GUILD_OP_BATCHED_EXPERT_EXEC, "cpu.expert_pool.split_multi_canonical_avx512",
                            "builtin.guild-kernels-cpu", GUILD_BACKEND_CPU, 90);

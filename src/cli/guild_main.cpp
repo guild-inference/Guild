@@ -59,6 +59,11 @@ bool parse_prefill_batch(const char* value, int64_t& batch) {
     }
 }
 
+/// The Metal engine reads a GGUF as it is; the CUDA one needs a prepared pack beside it.
+bool uses_gguf_directly(const guild::hardware::HardwareInfo& hw, const std::string& model) {
+    return hw.has_metal && !model.empty() && std::filesystem::is_regular_file(model);
+}
+
 bool resolve_model_descriptor(const std::string& path_or_name, guild::model::ModelDescriptor& desc) {
     bool described = false;
     if (guild::artifact::GPackReader::is_gpack_file(path_or_name)) {
@@ -288,6 +293,8 @@ int cmd_inspect(int argc, char** argv) {
     if (show_plan) {
         const auto hw = guild::hardware::detect_hardware();
         guild::memory::PlannerOptions opts;
+        if (hw.unified_memory)
+            opts.model_bytes = guild::model::describe_local_gguf(desc);
         guild::memory::ExecutionPlan plan = guild::memory::MemoryPlanner::plan(desc, hw, opts);
 
         if (json_mode) {
@@ -452,6 +459,8 @@ int cmd_serve(int argc, char** argv) {
 
     // Compute memory plan
     guild::memory::PlannerOptions planner_opts;
+    if (hw.unified_memory)
+        planner_opts.model_bytes = guild::model::describe_local_gguf(desc);
     planner_opts.context_length = desc.attn.context_length;
     auto plan = guild::memory::MemoryPlanner::plan(desc, hw, planner_opts);
     plan.prefill_batch = prefill_batch;
@@ -518,8 +527,11 @@ int cmd_serve(int argc, char** argv) {
         native_model = model;
     }
     const bool is_gpack_model = guild::artifact::GPackReader::is_gpack_file(native_model);
+    const bool bare_gguf = !is_gpack_model && uses_gguf_directly(hw, native_model);
+    if (bare_gguf && !std::filesystem::exists(tokenizer_dir))
+        tokenizer_dir.clear(); // the GGUF carries one
     bool real_weights_available =
-        is_gpack_model || (std::filesystem::exists(pack_dir) && std::filesystem::exists(native_model));
+        is_gpack_model || bare_gguf || (std::filesystem::exists(pack_dir) && std::filesystem::exists(native_model));
 
     if (!force_mock && real_weights_available) {
         guild::server::NativeInferenceEngineOptions n_opts;
@@ -609,7 +621,7 @@ int cmd_serve(int argc, char** argv) {
                   << "Model         " << bold() << desc.name << reset() << "\n"
                   << "Architecture  " << cyan() << desc.arch_name << " · MoE " << desc.moe.n_routed_experts << "x"
                   << desc.moe.k_active_experts << reset() << "\n"
-                  << "Context       " << plan.context_length << " · "
+                  << "Context       " << engine->max_context() << " · "
                   << guild::memory::kv_precision_to_string(plan.kv_format) << " · "
                   << guild::memory::kv_mode_to_string(plan.kv_mode) << "\n\n"
                   << "GPU           " << hw.summary_gpu() << "\n"
@@ -873,6 +885,8 @@ int cmd_show(int argc, char** argv) {
     if (show_plan) {
         const auto hw = guild::cli::detect_hardware();
         guild::memory::PlannerOptions popts;
+        if (hw.unified_memory)
+            popts.model_bytes = guild::model::describe_local_gguf(desc);
         popts.context_length = desc.attn.context_length;
         auto plan = guild::memory::MemoryPlanner::plan(desc, hw, popts);
 
@@ -1179,6 +1193,10 @@ int cmd_run(int argc, char** argv) {
             }
         } else if (std::filesystem::exists(model)) {
             m_opt = guild::models::ModelRegistry::instance().resolve(model, store);
+            if (!m_opt.has_value()) {
+                std::cerr << "guild run: '" << model << "' is not a file.  Pass the model file itself.\n";
+                return 1;
+            }
         } else {
             std::cerr << "guild run: unknown model '" << model << "'.\n"
                       << "Run 'guild list' to view installed models.\n";
@@ -1191,6 +1209,8 @@ int cmd_run(int argc, char** argv) {
     const auto hw = guild::cli::detect_hardware();
 
     guild::memory::PlannerOptions popts;
+    if (hw.unified_memory)
+        popts.model_bytes = guild::model::describe_local_gguf(desc);
     popts.context_length = desc.attn.context_length;
     auto plan = guild::memory::MemoryPlanner::plan(desc, hw, popts);
     plan.prefill_batch = prefill_batch;
@@ -1253,8 +1273,11 @@ int cmd_run(int argc, char** argv) {
         native_model = model;
     }
     const bool is_gpack_model = guild::artifact::GPackReader::is_gpack_file(native_model);
+    const bool bare_gguf = !is_gpack_model && uses_gguf_directly(hw, native_model);
+    if (bare_gguf && !std::filesystem::exists(tokenizer_dir))
+        tokenizer_dir.clear(); // the GGUF carries one
     bool real_weights_available =
-        is_gpack_model || (std::filesystem::exists(pack_dir) && std::filesystem::exists(native_model));
+        is_gpack_model || bare_gguf || (std::filesystem::exists(pack_dir) && std::filesystem::exists(native_model));
 
     if (!force_mock && real_weights_available) {
         guild::server::NativeInferenceEngineOptions n_opts;
@@ -1302,8 +1325,9 @@ int cmd_run(int argc, char** argv) {
     }
 
     std::cout << bold() << "Guild · " << manifest.name << reset() << "\n"
-              << (plan.context_length / 1024) << "K context · " << guild::memory::kv_precision_to_string(plan.kv_format)
-              << " " << guild::memory::kv_mode_to_string(plan.kv_mode) << "\n\n";
+              << (engine->max_context() / 1024) << "K context · "
+              << guild::memory::kv_precision_to_string(plan.kv_format) << " "
+              << guild::memory::kv_mode_to_string(plan.kv_mode) << "\n\n";
 
     std::string line;
     while (true) {

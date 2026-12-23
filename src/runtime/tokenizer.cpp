@@ -1,4 +1,5 @@
 #include "guild/runtime/tokenizer.hpp"
+#include "guild/artifact/gguf_reader.hpp"
 #include "guild/runtime/unicode_tables.hpp"
 #include "guild/server/json.hpp"
 
@@ -536,7 +537,80 @@ bool Tokenizer::serialize_binary(std::vector<uint8_t>& out, std::string& err_msg
     return cursor == total_size;
 }
 
-bool Tokenizer::load_binary(const uint8_t* data, size_t size, std::string& err_msg) {
+// The same checks as tools/guild_tokenizer.py's from_gguf, then the GBT1 path: one place builds the lookup tables.
+bool Tokenizer::load_gguf(const GgufFile& file, std::string& err_msg) {
+    loaded_ = false;
+    err_msg.clear();
+    const auto text = [&](const char* key) {
+        const MetaValue* v = file.get(key);
+        return v != nullptr ? v->s : std::string();
+    };
+    const std::string model = text("tokenizer.ggml.model"), pre = text("tokenizer.ggml.pre");
+    if (model != "gpt2" || pre != "qwen35") {
+        err_msg =
+            "the GGUF's tokenizer is '" + model + "' with the rules '" + pre + "' (expected 'gpt2' with 'qwen35')";
+        return false;
+    }
+    const std::vector<std::string> tokens = file.string_array("tokenizer.ggml.tokens");
+    const std::vector<std::string> merges = file.string_array("tokenizer.ggml.merges");
+    const std::vector<int32_t> types = file.int32_array("tokenizer.ggml.token_type");
+    const MetaValue* eos = file.get("tokenizer.ggml.eos_token_id");
+    if (tokens.empty() || merges.empty() || types.size() != tokens.size() || eos == nullptr ||
+        eos->u >= tokens.size()) {
+        err_msg = "the GGUF's tokenizer is incomplete (tokens, merges, token types or the end token)";
+        return false;
+    }
+    std::unordered_map<std::string, int32_t> ids;
+    ids.reserve(tokens.size() * 2);
+    GbtHeaderV1 hdr{};
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (!ids.emplace(tokens[i], (int32_t) i).second) {
+            err_msg = "the GGUF's vocabulary has a duplicate token, id " + std::to_string(i);
+            return false;
+        }
+        hdr.vocab_blob_bytes += tokens[i].size();
+    }
+    std::vector<int32_t> triples;
+    triples.reserve(merges.size() * 3);
+    for (const std::string& m : merges) {
+        const size_t space = m.find(' ');
+        const std::string left = m.substr(0, space), right = space == std::string::npos ? "" : m.substr(space + 1);
+        const auto l = ids.find(left), r = ids.find(right), both = ids.find(left + right);
+        if (l == ids.end() || r == ids.end() || both == ids.end()) {
+            err_msg =
+                "merge " + std::to_string(triples.size() / 3) + " of the GGUF's tokenizer is not in its vocabulary";
+            return false;
+        }
+        triples.insert(triples.end(), {l->second, r->second, both->second});
+    }
+    const std::string chat = text("tokenizer.chat_template");
+    hdr.vocab_size = (int32_t) tokens.size();
+    hdr.n_merges = (int32_t) merges.size();
+    hdr.eos_token_id = (int32_t) eos->u;
+    hdr.flags = 1u; // every merge resolved to ids above
+    hdr.chat_template_bytes = chat.size();
+
+    std::vector<uint8_t> blob; // laid out as serialize_binary writes it
+    const auto put = [&](const void* p, size_t n) {
+        blob.insert(blob.end(), (const uint8_t*) p, (const uint8_t*) p + n);
+    };
+    put(&hdr, sizeof hdr);
+    uint32_t at = 0;
+    for (const std::string& t : tokens) {
+        put(&at, sizeof at);
+        at += (uint32_t) t.size();
+    }
+    put(&at, sizeof at);
+    for (int32_t type : types)
+        blob.push_back((uint8_t) type);
+    for (const std::string& t : tokens)
+        put(t.data(), t.size());
+    put(triples.data(), triples.size() * sizeof(int32_t));
+    put(chat.data(), chat.size());
+    return load_binary(blob.data(), blob.size(), err_msg, false);
+}
+
+bool Tokenizer::load_binary(const uint8_t* data, size_t size, std::string& err_msg, bool needs_template) {
     loaded_ = false;
     err_msg.clear();
     vocab_tokens_.clear();
@@ -650,7 +724,8 @@ bool Tokenizer::load_binary(const uint8_t* data, size_t size, std::string& err_m
     std::string chat_err;
     if (!chat_template_.load_from_string(chat_src, chat_err)) {
         err_msg = "GBT1 chat template error: " + chat_err;
-        return false;
+        if (needs_template)
+            return false;
     }
 
     eos_token_ids_.clear();

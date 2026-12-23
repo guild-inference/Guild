@@ -1,8 +1,10 @@
 // Guild/Strata MIT: expert pack interpretation and file offsets stay in Core.
 // Arithmetic and feature-dispatch implementations belong to guild-kernels-cpu.
 #include "guild/kernels/cpu/expert_layout.hpp"
+#include "guild/kernels/cpu/gexec_expert.hpp"
 #include "guild/artifact/gpack.hpp"
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -265,5 +267,22 @@ bool expert_layout_load_gpack(const guild::artifact::GPackReader& gpack, int64_t
     active_mutable_layout() = std::move(next);
     return true;
 #endif
+}
+
+// Names of GEXEC implementations, not the kernels themselves: every host reads artifacts that carry them.
+bool is_gexec_interleaved_impl(const char* impl_id) noexcept {
+    if (!impl_id)
+        return false;
+    return std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx2") == 0 ||
+           std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx512") == 0;
+}
+
+bool is_gexec_optimized_cpu_impl(const char* impl_id) noexcept {
+    if (!impl_id)
+        return false;
+    return std::strcmp(impl_id, "cpu.expert_pool.gexec_fused_avx2") == 0 ||
+           std::strcmp(impl_id, "cpu.expert_pool.gexec_fused_avx512") == 0 ||
+           std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx2") == 0 ||
+           std::strcmp(impl_id, "cpu.expert_pool.gexec_interleaved_avx512") == 0;
 }
 } // namespace guild::kernels::cpu

@@ -9,6 +9,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace guild {
+class GgufFile;
+}
+
 namespace guild::runtime {
 
 class Tokenizer;
@@ -41,8 +45,12 @@ public:
     // Loads vocab.json, merges.txt, tokenizer.json, token_type.json, and chat_template.jinja
     bool load(const std::string& tokenizer_dir, std::string& err_msg);
 
+    // Loads the tokenizer a GGUF carries in its metadata (tokenizer.ggml.*), byte-level BPE with the qwen35 rules.  A
+    // chat template that is missing or unknown is no failure: chat_template() stays unloaded, and err_msg says why.
+    bool load_gguf(const GgufFile& file, std::string& err_msg);
+
     // Loads precomputed binary tokenizer (GBT1 section in GPACK)
-    bool load_binary(const uint8_t* data, size_t size, std::string& err_msg);
+    bool load_binary(const uint8_t* data, size_t size, std::string& err_msg, bool needs_template = true);
 
     // Serializes loaded tokenizer into deterministic GBT1 binary format
     bool serialize_binary(std::vector<uint8_t>& out, std::string& err_msg) const;

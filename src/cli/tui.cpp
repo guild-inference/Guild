@@ -749,12 +749,18 @@ int run_tui(const TuiOptions& opts) {
         }
     };
 
-    auto load_model_engine = [&](const std::string& target_model) {
-        if (is_generating.load()) {
+    // Ends a running answer.  Not to be called with state_mutex held: the answer's callbacks take it.
+    auto stop_generation = [&]() {
+        while (is_generating.load()) { // more than once: an answer that has not begun yet forgets an early stop
             if (engine)
                 engine->stop();
-            join_gen_thread();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        join_gen_thread();
+    };
+
+    auto load_model_engine = [&](const std::string& target_model) {
+        stop_generation();
 
         std::lock_guard<std::mutex> lock(state_mutex);
         active_model_name = target_model;
@@ -794,6 +800,8 @@ int run_tui(const TuiOptions& opts) {
         }
 
         memory::PlannerOptions popts;
+        if (hw.unified_memory)
+            popts.model_bytes = model::describe_local_gguf(active_desc);
         popts.context_length = std::min<int64_t>(active_desc.attn.context_length, 32768);
         active_plan = memory::MemoryPlanner::plan(active_desc, hw, popts);
         active_plan.prefill_batch = prefill_batch;
@@ -843,9 +851,13 @@ int run_tui(const TuiOptions& opts) {
                 pack_dir = m_opt->metadata.at("pack_dir");
         }
 
+        if (native_path.empty() && hw.has_metal && fs::is_regular_file(active_desc.file_path))
+            native_path = active_desc.file_path; // a catalog name whose weights the store has
         const bool is_gpack = artifact::GPackReader::is_gpack_file(native_path);
-        const bool can_load_native = !force_mock && hw.has_cuda &&
-                                     (is_gpack || (!native_path.empty() && !pack_dir.empty() && fs::exists(pack_dir)));
+        const bool can_load_native =
+            !force_mock && hw.has_gpu() &&
+            (is_gpack || (hw.has_metal && !native_path.empty()) || // the Metal engine reads the GGUF itself
+             (!native_path.empty() && !pack_dir.empty() && fs::exists(pack_dir)));
 
         native_engine_ptr.reset();
         engine.reset();
@@ -865,7 +877,10 @@ int run_tui(const TuiOptions& opts) {
 
             auto candidate = std::make_shared<server::NativeInferenceEngine>(std::move(n_opts));
             std::string init_err;
-            if (candidate->init(init_err)) {
+            const auto fits = memory::MemoryPlanner::validate(active_plan, hw, active_desc);
+            if (hw.unified_memory && !fits.valid) { // as run and serve decide it
+                status_banner = "Native load refused (" + fits.errors.front() + ") -> Mock preview ready";
+            } else if (candidate->init(init_err)) {
                 native_engine_ptr = candidate;
                 engine = candidate;
                 is_mock_engine = false;
@@ -911,8 +926,8 @@ int run_tui(const TuiOptions& opts) {
         }
         if (force_mock) {
             status_banner = "Ready (" + active_desc.name + " · Mock Engine)";
-        } else if (!hw.has_cuda) {
-            status_banner = "Ready (" + active_desc.name + " · No CUDA GPU detected, running interactive preview)";
+        } else if (!hw.has_gpu()) {
+            status_banner = "Ready (" + active_desc.name + " · No supported GPU detected, running interactive preview)";
         } else if (native_path.empty()) {
             status_banner = "Ready (" + active_desc.name + " · Run /pull or F2 Models to download weights)";
         }
@@ -1024,7 +1039,7 @@ int run_tui(const TuiOptions& opts) {
                     latest_telemetry.prompt_tok_s = pe.tok_s;
                     latest_telemetry.prompt_ms = pe.ms;
                 };
-                native_engine_ptr->session()->generate(g_req, n_tok_cb, telem, g_err, n_prefill_cb);
+                const bool ok = native_engine_ptr->session()->generate(g_req, n_tok_cb, telem, g_err, n_prefill_cb);
                 std::lock_guard<std::mutex> lock(state_mutex);
                 latest_telemetry = telem;
                 if (!messages.empty() && messages.back().role == "assistant") {
@@ -1037,12 +1052,13 @@ int run_tui(const TuiOptions& opts) {
                                                        std::to_string(telem.drafts_accepted) + "/" +
                                                        std::to_string(telem.drafts_offered) + " drafts)";
                 }
-                status_banner = telem.finish_reason == "cancel"
+                status_banner = !ok ? "Generation failed: " + g_err
+                                : telem.finish_reason == "cancel"
                                     ? "Generation cancelled by user"
                                     : ("Completed: " + std::to_string(telem.completion_tokens) + " tokens @ " +
                                        std::to_string(static_cast<int>(telem.decode_tok_s)) + " tok/s");
             } else {
-                cur_engine->generate_stream(req, on_tok, gen_res);
+                const bool ok = cur_engine->generate_stream(req, on_tok, gen_res);
                 std::lock_guard<std::mutex> lock(state_mutex);
                 latest_telemetry = cur_engine->last_telemetry();
                 latest_telemetry.decode_strategy_mode = decode_strategy;
@@ -1056,7 +1072,8 @@ int run_tui(const TuiOptions& opts) {
                                                        std::to_string(gen_res.drafts_accepted) + "/" +
                                                        std::to_string(gen_res.drafts_offered) + " drafts)";
                 }
-                status_banner = gen_res.finish_reason == "cancel"
+                status_banner = !ok ? "Generation failed: " + gen_res.error_message
+                                : gen_res.finish_reason == "cancel"
                                     ? "Generation cancelled by user"
                                     : ("Completed: " + std::to_string(gen_res.completion_tokens) + " tokens @ " +
                                        std::to_string(static_cast<int>(gen_res.decode_tok_s)) + " tok/s");
@@ -1085,6 +1102,7 @@ int run_tui(const TuiOptions& opts) {
             return false;
         }
         if (cmd == "/clear" || cmd == "/reset") {
+            stop_generation(); // which reset() below would wait for, while it waits for state_mutex
             std::lock_guard<std::mutex> lock(state_mutex);
             messages.clear();
             if (native_engine_ptr && native_engine_ptr->session()) {
@@ -1414,9 +1432,11 @@ int run_tui(const TuiOptions& opts) {
             const double ram_used = std::max(0.0, hw.ram_total_gib - hw.ram_free_gib);
             const double ram_ratio = hw.ram_total_gib > 0.0 ? (ram_used / hw.ram_total_gib) : 0.0;
             const double vram_used =
-                hw.gpu_vram_free_gib > 0.0
-                    ? std::max(0.0, hw.gpu_vram_gib - hw.gpu_vram_free_gib)
-                    : ((active_plan.dense_gpu_bytes + active_plan.kv_staging_bytes) / (1024.0 * 1024.0 * 1024.0));
+                hw.unified_memory // what the model holds of the memory it shares
+                    ? ((active_startup.dense_vram_bytes + active_startup.kv_device_bytes) / (1024.0 * 1024.0 * 1024.0))
+                    : hw.gpu_vram_free_gib > 0.0
+                          ? std::max(0.0, hw.gpu_vram_gib - hw.gpu_vram_free_gib)
+                          : ((active_plan.dense_gpu_bytes + active_plan.kv_staging_bytes) / (1024.0 * 1024.0 * 1024.0));
             const double vram_ratio = hw.gpu_vram_gib > 0.0 ? (vram_used / hw.gpu_vram_gib) : 0.0;
 
             auto push_side = [&](const std::string& s, const char* col = "") {
@@ -1427,7 +1447,13 @@ int run_tui(const TuiOptions& opts) {
             push_side("CPU : " + hw.summary_cpu());
             push_side("Cores: " + std::to_string(hw.cpu_physical_cores) + "C/" +
                       std::to_string(hw.cpu_logical_threads) + "T " +
-                      (hw.isa_avx512 ? "[AVX-512]" : (hw.isa_avx2 ? "[AVX2]" : "[Scalar]")));
+                      (hw.isa_avx512 ? "[AVX-512]"
+                       : hw.isa_avx2 ? "[AVX2]"
+#if defined(__aarch64__) || defined(_M_ARM64)
+                                     : "[NEON]"));
+#else
+                                     : "[Scalar]"));
+#endif
             {
                 std::ostringstream rs;
                 rs << "RAM : " << render_bar(ram_ratio, 10) << " " << std::fixed << std::setprecision(1) << ram_used

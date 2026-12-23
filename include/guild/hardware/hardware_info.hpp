@@ -21,6 +21,8 @@ struct HardwareInfo {
     int gpu_cc_major = 0;
     int gpu_cc_minor = 0;
     bool has_cuda = false;
+    bool has_metal = false;      ///< an Apple GPU, in a build with the Metal engine
+    bool unified_memory = false; ///< gpu_vram_bytes is a share of ram_total_bytes, not memory of its own
 
     bool isa_avx512 = false;
     bool isa_avx2 = false;
@@ -56,6 +58,11 @@ struct HardwareInfo {
         } else if (gpu_vram_free_gib > 0.0 && gpu_vram_free_bytes == 0) {
             gpu_vram_free_bytes = (uint64_t) (gpu_vram_free_gib * 1024.0 * 1024.0 * 1024.0);
         }
+    }
+
+    /// A GPU this build has an engine for.
+    bool has_gpu() const {
+        return has_cuda || has_metal;
     }
 
     std::string summary_cpu() const;

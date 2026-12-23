@@ -23,6 +23,8 @@ cmake -S . -B build-cpu -DCMAKE_BUILD_TYPE=Release -DGUILD_ENABLE_CUDA=OFF -DGUI
 cmake --build build-cpu -j"$(nproc)"
 ```
 
+On Apple silicon, `-DGUILD_ENABLE_METAL=ON` builds the Metal engine and its tests
+([METAL_BACKEND.md](architecture/METAL_BACKEND.md)); without it the CPU-only build works there too.
 AMD users build with `-DGUILD_ENABLE_HIP=ON` (see `cmake/hip_backend.cmake` for the supported architectures).
 The build has no network dependency once the pinned backend sources are fetched; `cmake -L` lists every option,
 and the comments next to `option()` in `CMakeLists.txt` say what each one does.

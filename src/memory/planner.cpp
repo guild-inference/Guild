@@ -20,12 +20,19 @@ std::string ExecutionPlan::to_human_string() const {
     char buf[128];
 
     oss << "Memory plan\n";
-    std::snprintf(buf, sizeof(buf), "  Host RAM        %.0f GiB\n",
-                  (double) total_host_ram_bytes / (1024.0 * 1024.0 * 1024.0));
-    oss << buf;
-    std::snprintf(buf, sizeof(buf), "  GPU VRAM        %.1f GiB\n\n",
-                  (double) total_gpu_vram_bytes / (1024.0 * 1024.0 * 1024.0));
-    oss << buf;
+    if (unified_memory) {
+        std::snprintf(buf, sizeof(buf), "  Unified memory  %.0f GiB, up to %.1f GiB for the GPU\n\n",
+                      (double) total_host_ram_bytes / (1024.0 * 1024.0 * 1024.0),
+                      (double) total_gpu_vram_bytes / (1024.0 * 1024.0 * 1024.0));
+        oss << buf;
+    } else {
+        std::snprintf(buf, sizeof(buf), "  Host RAM        %.0f GiB\n",
+                      (double) total_host_ram_bytes / (1024.0 * 1024.0 * 1024.0));
+        oss << buf;
+        std::snprintf(buf, sizeof(buf), "  GPU VRAM        %.1f GiB\n\n",
+                      (double) total_gpu_vram_bytes / (1024.0 * 1024.0 * 1024.0));
+        oss << buf;
+    }
 
     oss << "  Experts\n";
     std::snprintf(buf, sizeof(buf), "    total         %.2f GiB\n",
@@ -127,6 +134,7 @@ std::string ExecutionPlan::to_json_string() const {
         << "  \"remaining_vram_bytes\": " << remaining_vram_bytes << ",\n"
         << "  \"total_host_ram_bytes\": " << total_host_ram_bytes << ",\n"
         << "  \"total_gpu_vram_bytes\": " << total_gpu_vram_bytes << ",\n"
+        << "  \"unified_memory\": " << (unified_memory ? "true" : "false") << ",\n"
         << "  \"warnings\": [";
     for (size_t i = 0; i < warnings.size(); ++i) {
         oss << "\n    \"" << warnings[i] << "\"";
@@ -195,8 +203,95 @@ uint64_t MemoryPlanner::calculate_safety_reserve_bytes(const hardware::HardwareI
     }
 }
 
+namespace {
+
+/// What the GPU may hold of a unified pool: Metal's recommendation, short of what the rest of the system needs.
+uint64_t unified_limit(const hardware::HardwareInfo& hw) {
+    const uint64_t headroom = MemoryPlanner::kUnifiedHeadroomBytes;
+    return std::min(hw.gpu_vram_bytes, hw.ram_total_bytes > headroom ? hw.ram_total_bytes - headroom : 0);
+}
+
+uint64_t unified_needed(const ExecutionPlan& p) {
+    return p.dense_gpu_bytes + p.routed_expert_total_bytes + p.persistent_gpu_kv_bytes + p.prompt_scratch_bytes +
+           p.safety_reserve_bytes;
+}
+
+// Unified memory (Apple silicon): one pool, so the two-tier plan below would count it twice and promise more than there
+// is.  Everything - dense weights, every expert, K/V - lies where the GPU reads it; there is no cache to size, no copy
+// to pin and nothing to move.  What gives way when memory is short is the context.
+ExecutionPlan plan_unified(const model::ModelDescriptor& desc, const hardware::HardwareInfo& hw,
+                           const PlannerOptions& options) {
+    ExecutionPlan p;
+    p.unified_memory = true;
+    p.total_host_ram_bytes = hw.ram_total_bytes;
+    p.total_gpu_vram_bytes = hw.gpu_vram_bytes;
+    p.kv_format = KvPrecision::FP16;
+    p.kv_mode = KvMode::Resident;
+    p.pool_workers = options.pool_workers;
+    p.spec_min_p = options.spec_min_p;
+    p.pcie_expert_fraction = 0.0;
+    p.prefill_chunk = options.prefill_chunk.value_or(512);
+    p.prompt_scratch_bytes = MemoryPlanner::calculate_prompt_scratch_bytes(desc, p.prefill_chunk);
+    p.safety_reserve_bytes = MemoryPlanner::calculate_safety_reserve_bytes(hw);
+    const ExpertTierDistribution all = calculate_expert_distribution(desc, UINT64_MAX, 0, std::nullopt, std::nullopt);
+    p.routed_expert_total_bytes = p.routed_experts_ram_bytes = all.total_bytes;
+    p.total_routed_experts = p.routed_experts_in_ram = all.total_experts;
+    p.dense_gpu_bytes = options.model_bytes > all.total_bytes ? options.model_bytes - all.total_bytes
+                                                              : MemoryPlanner::estimate_dense_gpu_bytes(desc);
+
+    const int64_t asked =
+        options.context_length.value_or(desc.attn.context_length > 0 ? desc.attn.context_length : 262144);
+    p.context_length = std::min(asked, MemoryPlanner::kUnifiedContextLimit);
+    const uint64_t limit = unified_limit(hw);
+    const auto size_kv = [&] {
+        p.persistent_gpu_kv_bytes =
+            calculate_kv_budget(desc, p.context_length, p.kv_format, KvMode::Resident).persistent_gpu_bytes;
+        return unified_needed(p);
+    };
+    while (size_kv() > limit && p.context_length > 4096)
+        p.context_length = std::max<int64_t>(4096, p.context_length / 2);
+    if (p.context_length < std::min(asked, MemoryPlanner::kUnifiedContextLimit))
+        p.warnings.push_back("Reduced the context to " + std::to_string(p.context_length) +
+                             " tokens to fit the model in memory.");
+    const uint64_t needed = unified_needed(p);
+    p.remaining_vram_bytes = p.remaining_host_ram_bytes = limit > needed ? limit - needed : 0;
+    return p;
+}
+
+PlanValidation validate_unified(const ExecutionPlan& plan, const hardware::HardwareInfo& hw) {
+    PlanValidation val;
+    if (plan.context_length <= 0)
+        val.errors.push_back("Context length must be greater than 0.");
+    const uint64_t needed = unified_needed(plan), limit = unified_limit(hw);
+    if (needed > limit) {
+        char buf[200];
+        std::snprintf(buf, sizeof(buf),
+                      "The model needs about %.1f GiB with a context of %lld tokens; this machine can give the GPU "
+                      "%.1f GiB of its %.0f GiB.",
+                      (double) needed / (1024.0 * 1024.0 * 1024.0), (long long) plan.context_length,
+                      (double) limit / (1024.0 * 1024.0 * 1024.0),
+                      (double) hw.ram_total_bytes / (1024.0 * 1024.0 * 1024.0));
+        val.errors.push_back(buf);
+        // macOS keeps the GPU to a part of the memory; where only that part is too small, say how to raise it
+        const uint64_t most = hw.ram_total_bytes - std::min(hw.ram_total_bytes, MemoryPlanner::kUnifiedHeadroomBytes);
+        if (needed <= most) {
+            std::snprintf(buf, sizeof(buf),
+                          "  It fits when macOS lets the GPU have more, until the next restart: "
+                          "sudo sysctl iogpu.wired_limit_mb=%llu",
+                          (unsigned long long) (most >> 20));
+            val.errors.back() += buf;
+        }
+    }
+    val.valid = val.errors.empty();
+    return val;
+}
+
+} // namespace
+
 ExecutionPlan MemoryPlanner::plan(const model::ModelDescriptor& desc, const hardware::HardwareInfo& hw,
                                   const PlannerOptions& options) {
+    if (hw.unified_memory)
+        return plan_unified(desc, hw, options);
     ExecutionPlan p;
 
     // 1. Context length & KV precision (preserves explicit requests)
@@ -346,6 +441,8 @@ ExecutionPlan MemoryPlanner::plan(const model::ModelDescriptor& desc, const hard
 
 PlanValidation MemoryPlanner::validate(const ExecutionPlan& plan, const hardware::HardwareInfo& hw,
                                        const model::ModelDescriptor& /*desc*/) {
+    if (plan.unified_memory)
+        return validate_unified(plan, hw);
     PlanValidation val;
 
     // The only hard error is "the plan cannot allocate what it must allocate": context, worst-case VRAM, and the

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -26,8 +27,16 @@
 #include <windows.h>
 #endif
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
+
 #if defined(GUILD_ENABLE_CUDA)
 #include <cuda_runtime.h>
+#endif
+#if defined(GUILD_ENABLE_METAL)
+#include "guild/metal/device.hpp"
 #endif
 
 namespace guild::hardware {
@@ -99,6 +108,34 @@ void probe_windows_cpu_and_ram(HardwareInfo& hw) {
         hw.ram_free_gib = static_cast<double>(hw.ram_free_bytes) / (1024.0 * 1024.0 * 1024.0);
     }
 }
+#elif defined(__APPLE__)
+template <class T> T sysctl_number(const char* name, T fallback) {
+    T v{};
+    size_t n = sizeof v;
+    return sysctlbyname(name, &v, &n, nullptr, 0) == 0 && n == sizeof v ? v : fallback;
+}
+
+void probe_macos_cpu_and_ram(HardwareInfo& hw) {
+    char brand[128] = {};
+    size_t n = sizeof brand - 1;
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &n, nullptr, 0) == 0)
+        hw.cpu_model = trim(brand);
+    hw.cpu_sockets = std::max(1, sysctl_number<int>("hw.packages", 1));
+    hw.cpu_logical_threads = sysctl_number<int>("hw.logicalcpu", (int) std::thread::hardware_concurrency());
+    hw.cpu_physical_cores = sysctl_number<int>("hw.physicalcpu", hw.cpu_logical_threads);
+    hw.ram_total_bytes = sysctl_number<uint64_t>("hw.memsize", 0);
+    // Free is what Activity Monitor does not count as used: programs' own pages, wired and compressed ones.  Cached
+    // files are free to take, but not those a GPU has wired, as it has a loaded model.
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const mach_port_t host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vm, &count) == KERN_SUCCESS) {
+        const uint64_t own = vm.internal_page_count - std::min<uint64_t>(vm.internal_page_count, vm.purgeable_count);
+        const uint64_t used = (own + vm.wire_count + vm.compressor_page_count) * vm_kernel_page_size;
+        hw.ram_free_bytes = hw.ram_total_bytes - std::min(hw.ram_total_bytes, used);
+    }
+    mach_port_deallocate(mach_task_self(), host);
+}
 #else
 void probe_linux_cpu(HardwareInfo& hw) {
     std::ifstream cpuinfo("/proc/cpuinfo");
@@ -140,6 +177,10 @@ void probe_linux_cpu(HardwareInfo& hw) {
     hw.cpu_sockets = std::max(1, (int) physical_sockets.size());
     if (hw.cpu_physical_cores == 0)
         hw.cpu_physical_cores = hw.cpu_logical_threads;
+#if defined(__aarch64__)
+    if (hw.cpu_model.empty())
+        hw.cpu_model = "arm64 CPU"; // an arm64 kernel lists no model name
+#endif
 }
 
 void probe_linux_ram(HardwareInfo& hw) {
@@ -166,6 +207,25 @@ void probe_linux_ram(HardwareInfo& hw) {
 #endif
 
 void probe_gpu(HardwareInfo& hw) {
+#if defined(__APPLE__)
+#if defined(GUILD_ENABLE_METAL)
+    // Once per process: a Mac's GPU stays the same, and a forked child that asks Metal may be ended by macOS.
+    static const std::optional<metal::DeviceInfo> gpu = [] {
+        metal::DeviceInfo found;
+        std::string reason;
+        return metal::describe_device(found, reason) ? std::optional(found) : std::nullopt;
+    }();
+    if (gpu) {
+        hw.gpu_count = 1;
+        hw.has_metal = true;
+        hw.unified_memory = true;
+        hw.gpu_name = gpu->name;
+        hw.gpu_vram_bytes = hw.gpu_vram_free_bytes = gpu->working_set_bytes;
+    }
+#endif
+    (void) hw;
+    return; // no NVIDIA driver to ask on macOS
+#endif
 #if defined(GUILD_ENABLE_CUDA)
     int count = 0;
     cudaError_t err = cudaGetDeviceCount(&count);
@@ -243,6 +303,8 @@ HardwareInfo detect_hardware() {
     HardwareInfo hw;
 #if defined(_WIN32)
     probe_windows_cpu_and_ram(hw);
+#elif defined(__APPLE__)
+    probe_macos_cpu_and_ram(hw);
 #else
     probe_linux_cpu(hw);
     probe_linux_ram(hw);
@@ -285,7 +347,11 @@ std::string HardwareInfo::summary_cpu() const {
         name = name.substr(0, at);
 
     s += trim(name);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return s.empty() ? "arm64 CPU" : s;
+#else
     return s.empty() ? "x86_64 CPU" : s;
+#endif
 }
 
 std::string HardwareInfo::summary_gpu() const {
@@ -301,7 +367,7 @@ std::string HardwareInfo::summary_gpu() const {
         name.erase(pos, nvid2.length());
 
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.1f GiB", gpu_vram_gib);
+    std::snprintf(buf, sizeof(buf), unified_memory ? "%.1f GiB of unified memory" : "%.1f GiB", gpu_vram_gib);
     return trim(name) + " · " + buf;
 }
 

@@ -437,7 +437,8 @@ OpenAiOutputParser::OpenAiOutputParser(bool prompt_opened_think, const std::vect
                                        bool stream_tools)
     : state_(prompt_opened_think ? State::Reasoning : State::DetectStart),
       prompt_opened_think_(prompt_opened_think),
-      stream_tools_(stream_tools) {
+      stream_tools_(stream_tools),
+      raw_acc_(prompt_opened_think ? "" : "\n</think>\n\n") { // a prompt without thinking has closed the block itself
     for (const auto& t : tools) {
         if (!t.name.empty()) {
             schemas_[t.name] = t;

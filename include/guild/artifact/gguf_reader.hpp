@@ -368,8 +368,47 @@ public:
     const uint8_t* tensor_data(const TensorInfo& t) const {
         return base_ + data_start_ + t.offset;
     }
+    /// The whole file, file_size() bytes from a page boundary on.
+    const uint8_t* mapping() const {
+        return base_;
+    }
+    /// Every element of a metadata array; empty when the key is absent or holds something else.  metadata() keeps the
+    /// first 64 of each array: a tokenizer's have hundreds of thousands, which most readers of a file never want.
+    std::vector<std::string> string_array(const std::string& key) const {
+        std::vector<std::string> out;
+        each_element(key, MetaType::STRING, [&](MetaValue&& v) { out.push_back(std::move(v.s)); });
+        return out;
+    }
+    std::vector<int32_t> int32_array(const std::string& key) const {
+        std::vector<int32_t> out;
+        each_element(key, MetaType::I32, [&](MetaValue&& v) { out.push_back((int32_t) (int64_t) v.u); });
+        return out;
+    }
 
 private:
+    /// Walks the header again up to `key` and hands over its elements one by one.
+    template <class F> void each_element(const std::string& key, MetaType elem, F&& take) const {
+        const MetaValue* found = get(key);
+        if (found == nullptr || found->type != MetaType::ARRAY || found->elem != elem)
+            return;
+        Cursor c(base_, size_);
+        c.read<uint32_t>(); // magic
+        c.read<uint32_t>(); // version
+        c.read<uint64_t>(); // tensors
+        for (uint64_t n = c.read<uint64_t>(); n > 0; --n) {
+            const std::string at = c.str();
+            const MetaType type = (MetaType) c.read<uint32_t>();
+            if (at != key) {
+                read_value(c, type);
+                continue;
+            }
+            c.read<uint32_t>(); // the element type, checked above
+            for (uint64_t i = c.read<uint64_t>(); i > 0; --i)
+                take(read_value(c, elem));
+            return;
+        }
+    }
+
     void open() {
 #ifdef _WIN32
         HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -401,7 +440,12 @@ private:
         if (fstat(fd, &st) != 0)
             throw std::runtime_error("fstat failed");
         size_ = (uint64_t) st.st_size;
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+#ifdef __APPLE__
+        const int sharing = MAP_SHARED; // macOS locks no page of a file that is mapped privately (src/metal/qwen35.cpp)
+#else
+        const int sharing = MAP_PRIVATE;
+#endif
+        void* p = mmap(nullptr, size_, PROT_READ, sharing, fd, 0);
         if (p == MAP_FAILED)
             throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*) p;

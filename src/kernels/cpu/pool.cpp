@@ -5,9 +5,12 @@
 #include "guild/kernels/cpu/numa.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -18,10 +21,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "pool_affinity_win.hpp"
-#else
+#elif defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
 #include "pool_affinity_linux.hpp"
+#else
+#include "pool_affinity_none.hpp"
 #endif
 
 namespace guild::kernels::cpu {
@@ -30,9 +35,18 @@ extern "C" const guild_cpu_backend_ext_v2_t* guild_cpu_backend_table_v2();
 #endif
 
 namespace {
+/// One turn of a spin loop, told to the core as such.
+inline void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#else
+    __asm__ __volatile__("yield");
+#endif
+}
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+#if defined(__x86_64__) || defined(_M_X64)
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("avx2")))
 #endif
@@ -54,9 +68,12 @@ bool slice_all_finite_avx2(const float* values, int count) noexcept {
     }
     return true;
 }
+#endif
 inline bool slice_all_finite(const float* values, int count) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
     if (cpu_avx2_ok())
         return slice_all_finite_avx2(values, count);
+#endif
     for (int i = 0; i < count; ++i) {
         uint32_t bits;
         std::memcpy(&bits, values + i, sizeof(bits));
@@ -66,7 +83,7 @@ inline bool slice_all_finite(const float* values, int count) noexcept {
     return true;
 }
 double thread_cpu_ms() {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     timespec value{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value);
     return double(value.tv_sec) * 1000.0 + double(value.tv_nsec) / 1e6;
@@ -374,7 +391,7 @@ bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
     return detail::set_thread_group_affinity(core, worker);
 #else
     const int error = detail::pin_thread_to_cpu(core);
-    if (error != 0)
+    if (error != 0 && error != ENOTSUP) // a system without affinity is no fault to report per worker
         std::fprintf(stderr, "guild cpu pool: affinity for worker %d (CPU %d) failed: %d; previous affinity kept\n",
                      worker, core, error);
     return error == 0;
@@ -403,6 +420,8 @@ ThreadAffinity pin_current_thread(int core) {
     int error = detail::get_thread_affinity(previous.mask);
     if (error == 0)
         error = detail::pin_thread_to_cpu(core);
+    if (error == ENOTSUP)
+        return {};
     if (error != 0) {
         std::fprintf(stderr, "guild cpu pool: host affinity for CPU %d failed: %d; previous affinity kept\n", core,
                      error);
@@ -650,7 +669,7 @@ void ExpertPool::worker(int id) {
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed))
                 return;
-            _mm_pause();
+            spin_pause();
             if ((++spins & 1023u) != 0)
                 continue;
             if (std::chrono::steady_clock::now() - parked_at < spin_before_sleep_)
@@ -755,7 +774,7 @@ void ExpertPool::wait_parked(const char* what) {
     // ack_: every worker has acked the current epoch (only the host writes `epoch_`)
     const uint32_t want = ack_ ? (uint32_t) n_ * (epoch_.load(std::memory_order_relaxed) + 1u) : (uint32_t) n_;
     while (parked_.load(std::memory_order_acquire) != want) {
-        _mm_pause();
+        spin_pause();
         if ((++spins & 1023u) != 0)
             continue;
         const auto now = std::chrono::steady_clock::now();
@@ -782,7 +801,7 @@ void ExpertPool::wait_done(int n) {
         const uint32_t d = done_.load(std::memory_order_acquire);
         if (d >= (uint32_t) n)
             return; // `>=`: never a wait that an overshoot outlives
-        _mm_pause();
+        spin_pause();
         if ((++spins & 1023u) != 0)
             continue;
         const auto now = std::chrono::steady_clock::now();
@@ -1022,7 +1041,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                                                                    : (n_embd * (part + 1) / fused_down_parts_));
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 while (sb.hq_ready.load(std::memory_order_acquire) == 0) {
-                    _mm_pause();
+                    spin_pause();
                 }
                 std::chrono::steady_clock::time_point t_c, t_d;
                 if (time_phases)

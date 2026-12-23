@@ -64,7 +64,9 @@ Notes on the stages that are easy to get wrong:
 Two invariants hold for every entry point:
 
 * **Fail-closed readiness.** `ready` is cleared and re-checked when a generation starts; any failure after the
-  first device work leaves it false, so later requests are refused instead of running on a half-valid model.
+  first device work leaves it false, so later requests are refused instead of running on a half-valid model.  The
+  Metal engine can empty its state, so it refuses only after three failures in a row
+  ([METAL_BACKEND.md](METAL_BACKEND.md)).
 * **Pinning.** The runner and kernel leases taken by the model and by each session keep the resolved providers
   loaded and their streams alive. Package disable or uninstall therefore fails, rather than forcing an unload
   under a running session ([PHASE2E_PACKAGE_LIFECYCLE.md](PHASE2E_PACKAGE_LIFECYCLE.md)).

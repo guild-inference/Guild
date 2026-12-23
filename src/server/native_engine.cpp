@@ -10,6 +10,7 @@
 // and the CUDA bridges it pinned are not safe to destroy while another thread is reading their callbacks.
 
 #include "guild/server/native_engine.hpp"
+#include <algorithm>
 #include <exception>
 
 namespace guild::server {
@@ -30,6 +31,9 @@ bool NativeInferenceEngine::init(std::string& error_msg) try {
         return false;
     }
 
+    // a model may hold fewer tokens than planned (GLM and Metal size their own context): sessions and max_context()
+    // go by what it holds
+    options_.plan.context_length = std::min(options_.plan.context_length, model_->plan().context_length);
     session_ = model_->create_session(options_.plan.context_length);
     if (!session_) {
         error_msg = "failed to create in-process session";

@@ -88,7 +88,11 @@ GExecHardwareFingerprint GExecHardwareFingerprint::detect() {
     const auto hw = guild::hardware::detect_hardware();
     const auto caps = guild::kernels::query_host_device_capabilities();
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+    fp.cpu_vendor = "aarch64";
+#else
     fp.cpu_vendor = "x86_64";
+#endif
     fp.cpu_brand = hw.cpu_model;
     fp.cpu_feature_flags = static_cast<uint32_t>(caps.cpu_isa_flags);
     fp.cpu_physical_cores = hw.cpu_physical_cores;

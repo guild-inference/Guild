@@ -1,7 +1,10 @@
 #include "guild/model/archetype.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <utility>
 
 namespace guild::model {
 namespace {
@@ -346,6 +349,29 @@ bool ArchetypeRegistry::describe_gguf(const GgufFile& gguf, ModelDescriptor& out
         return false;
     }
     return arch->describe(gguf, out, err);
+}
+
+uint64_t describe_local_gguf(ModelDescriptor& desc) try {
+    const GgufModel file = GgufModel::open(desc.file_path);
+    ModelDescriptor found;
+    std::string err;
+    if (!ArchetypeRegistry::instance().describe_gguf(file.meta(), found, err))
+        return 0;
+    uint64_t all = 0, experts = 0;
+    for (size_t s = 0; s < file.size(); ++s) {
+        all += file.shard(s).file_size() - file.shard(s).data_start();
+        for (const TensorInfo& t : file.shard(s).tensors()) // blk.<layer>.ffn_{gate,up,down}_exps.weight
+            if (t.name.find("_exps.weight") != std::string::npos && t.name.rfind("blk.", 0) == 0 &&
+                std::atoll(t.name.c_str() + 4) < found.attn.n_layers) // not a draft layer's
+                experts += tensor_payload_bytes(t);
+    }
+    if (const int64_t n = found.moe.total_routed_experts(found.attn.n_layers); n > 0 && experts != 0)
+        found.moe.expert_blob_bytes = (int64_t) (experts / (uint64_t) n);
+    found.name = desc.name;
+    desc = std::move(found);
+    return all;
+} catch (const std::exception&) {
+    return 0;
 }
 
 } // namespace guild::model

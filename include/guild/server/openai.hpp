@@ -83,6 +83,7 @@ public:
     const std::string& content() const {
         return content_acc_;
     }
+    /// What follows "<think>\n" in the conversation, for the next turn's prompt to repeat (chat_template.cpp).
     const std::string& raw_output() const {
         return raw_acc_;
     }

@@ -170,7 +170,13 @@ cmake --build build-cuda12 -j$(nproc)
 # Older CPUs without AVX2 (Sandy/Ivy Bridge AVX or SSE4.2)
 cmake -S . -B build-avx -DCMAKE_BUILD_TYPE=Release -DGUILD_ISA_FLOOR=avx
 cmake --build build-avx -j$(nproc)
+
+# Apple silicon (macOS 15+, experimental): runs Ornith / qwen35moe GGUF files on the Mac's GPU
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGUILD_ENABLE_METAL=ON
+cmake --build build -j$(sysctl -n hw.ncpu)
 ```
+
+The Metal engine, what it supports and what was measured: [docs/architecture/METAL_BACKEND.md](docs/architecture/METAL_BACKEND.md).
 
 Then:
 

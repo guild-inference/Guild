@@ -990,6 +990,38 @@ int main() {
         CHECK(kv_engine->last_prompt().find("Need to call get_temp.") != std::string::npos);
 
         kv_server.stop();
+
+        // With a chat template, the next prompt goes on from exactly what the model has seen and written, with thinking
+        // and without: anything else changes its own words for it, and has them read again.
+        struct Templated : guild::server::MockInferenceEngine {
+            guild::runtime::ChatTemplate chat;
+            const guild::runtime::ChatTemplate* chat_template() const override {
+                return &chat;
+            }
+        };
+        for (const bool think : {false, true}) {
+            auto engine = std::make_shared<Templated>();
+            CHECK(engine->chat.load_from_string("{# qwen #}", err));
+            const std::string written = think ? "Easy.\n</think>\n\nCanberra." : "Canberra.";
+            engine->set_script(written);
+            guild::server::Server chat_server(engine, opts);
+            CHECK(chat_server.start());
+            const std::string effort = think ? "\"high\"" : "\"none\"";
+            const std::string question = "{\"role\":\"user\",\"content\":\"The capital of Australia?\"}";
+            const auto ask = [&](const std::string& messages) {
+                const auto r =
+                    send_http_request(chat_server.bound_port(), "POST", "/v1/chat/completions",
+                                      "{\"messages\":[" + messages + "],\"reasoning_effort\":" + effort + "}",
+                                      {{"Content-Type", "application/json"}});
+                CHECK(r.status_code == 200);
+                return engine->last_prompt();
+            };
+            const std::string first = ask(question);
+            const std::string second =
+                ask(question + ",{\"role\":\"assistant\",\"content\":\"Canberra.\"}," + question);
+            CHECK(second.rfind(first + written + "<|im_end|>\n", 0) == 0);
+            chat_server.stop();
+        }
         std::cout << "  -> PASSED\n";
     }
 
